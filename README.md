@@ -23,7 +23,7 @@ Skill2Env turns [Agent Skills](https://agentskills.io) into RL-ready terminal ta
 
 - Linux host with Docker running (`docker info` works). 
 - Python 3.12+ and [`uv`](https://docs.astral.sh/uv/).
-- A Codex login at `~/.codex/auth.json` (see below). The Codex agents inside the containers use this file for authentication.
+- A Mistral API key (see below). The [Mistral Vibe](https://github.com/mistralai/mistral-vibe) agents inside the containers use it for authentication.
 - Internet access while generating: planner and creator containers research and download public assets. 
 
 ## Install
@@ -34,18 +34,20 @@ cd Skill2Env
 uv sync
 ```
 
-## Authenticate Codex
+## Authenticate Mistral
 
-Install the Codex CLI and sign in once. This writes `~/.codex/auth.json`, which `skill2env` bind-mounts
-into every agent container:
+Create an API key in the [Mistral console](https://console.mistral.ai) and make it available to
+`skill2env`, either as an environment variable or in Vibe's own dotenv file:
 
 ```bash
-npm install -g @openai/codex
-codex login
+export MISTRAL_API_KEY=<your-key>
+# or: add "MISTRAL_API_KEY=<your-key>" to ~/.vibe/.env
 ```
 
-On a headless server, sign in on a machine with a browser and copy `~/.codex/auth.json` to the server
-(or pass `--auth-json /path/to/auth.json`).
+The key is passed into every agent container as an environment variable; it is never written to
+disk inside the container or printed in logs. Use `--api-key-env NAME` if your key lives under a
+different environment variable name. On a headless server, export the key in the shell that runs
+`skill2env` (or copy `~/.vibe/.env` from a machine where `vibe --setup` already stored it).
 
 Also log in to Docker Hub so base-image resolution uses your authenticated pull quota.
 
@@ -68,8 +70,10 @@ uv run skill2env generate \
 ```
 
 The command prints the private run directory (`.skill2env/runs/<run-id>/`) at startup and a JSON
-summary at the end. A successful run has `retained_tasks >= 1`, and each retained task lands under
-`output/quickstart/`:
+summary at the end. While creators run, the progress line shows live activity (model iterations and
+task-file counts) published from each agent's session journal; per-job logs and full transcripts
+land in the run directory. A successful run has `retained_tasks >= 1`, and each retained task lands
+under `output/quickstart/`:
 
 ```text
 output/quickstart/
@@ -108,22 +112,23 @@ Retained tasks keep the source hierarchy under `--out`. `--resume` skips every S
 run into the same `--out` already finished, so interrupted batches continue where they stopped.
 
 Start with a small `--max-parallel-workers` (about one per two CPU cores) and raise it only after
-watching CPU, memory, Docker, and Codex rate-limit behavior.
+watching CPU, memory, Docker, and Mistral API rate-limit behavior.
 
 ### Options
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--max-tasks-per-skill N` | planner decides (≤ 8) | Cap on tasks per Skill |
-| `--max-parallel-workers N` | 4 | Concurrent Codex agents (planner + creators) |
+| `--max-parallel-workers N` | 4 | Concurrent Vibe agents (planner + creators) |
 | `--max-task-size-mib N` | 128 | Reject completed tasks larger than this |
-| `--model NAME` | `gpt-5.6-sol` | Codex model for planner and creators |
-| `--reasoning-effort LEVEL` | `xhigh` | `low`, `medium`, `high`, `xhigh`, or `max` |
-| `--creator-timeout-sec N` | 3600 | Wall-clock limit per Codex call |
-| `--codex-max-attempts N` | 5 | Retries per Codex call on transient failures (rate limits, auth refresh races) |
-| `--codex-retry-base-sec N` | 15 | First retry delay; doubles with jitter, capped at 5 minutes |
-| `--auth-json PATH` | `~/.codex/auth.json` | Codex auth file to mount |
-| `--codex-version VER` | pinned | Codex CLI version installed in the generator image |
+| `--model NAME` | `mistral-5-0-flash` | Canonical Mistral API model ID for task creators |
+| `--analyst-model NAME` | `mistral-5-0-nano` | Canonical Mistral API model ID for the planning pass |
+| `--thinking LEVEL` | `high` | `off`, `low`, `medium`, `high`, `xhigh`, or `max` |
+| `--creator-timeout-sec N` | 3600 | Wall-clock limit per Vibe call |
+| `--vibe-max-attempts N` | 5 | Retries per Vibe call on transient failures (rate limits, upstream errors) |
+| `--vibe-retry-base-sec N` | 15 | First retry delay; doubles with jitter, capped at 5 minutes |
+| `--api-key-env NAME` | `MISTRAL_API_KEY` | Host env var holding the Mistral API key (also read from `~/.vibe/.env`) |
+| `--vibe-version VER` | pinned | Vibe CLI version installed in the generator image |
 | `--generator-image IMAGE` | built locally | Use a prebuilt generator image instead |
 | `--run-dir PATH` | `.skill2env/runs/<run-id>` | Where private run state is written |
 | `--resume` | off | Skip Skills already finished under `--out` |
@@ -132,17 +137,23 @@ watching CPU, memory, Docker, and Codex rate-limit behavior.
 
 ## Troubleshooting
 
-Codex runs a nested sandbox inside its container. On Ubuntu hosts with AppArmor, allow unprivileged
-user namespaces once and make it persistent:
+- **`auth_missing` at startup**: the Mistral API key was not found. Export `MISTRAL_API_KEY` or add
+  it to `~/.vibe/.env` (see [Authenticate Mistral](#authenticate-mistral)).
+- **`vibe_failed` with `Invalid API key`**: the key was rejected by the Mistral API (HTTP 401).
+  Check that it is active in the console and has access to the pinned models.
+- **Rate limits (`vibe_failed` mentioning 429)**: lower `--max-parallel-workers`; the retry loop
+  backs off automatically, and Vibe also retries retryable API failures internally.
+- **Creator timeouts (`vibe_timeout`)**: raise `--creator-timeout-sec`; each call is bounded by
+  Vibe's own `--time-limit` plus a host-side grace period.
+- **Environment builds fail with `QEMU internal SIGSEGV` on ARM hosts**: a generated task pinned a
+  single-architecture base image (an amd64-only `@sha256:` digest), so Docker builds it under QEMU
+  user emulation, where toolchains such as .NET crash. Creators are prompted to check `uname -m`
+  and prefer multi-architecture tags; if a task still fails this way, regenerate it or switch its
+  `environment/Dockerfile` to a multi-arch tag (manifest-list digests are fine — they resolve per
+  architecture).
 
-```bash
-sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-echo "kernel.apparmor_restrict_unprivileged_userns = 0" | sudo tee /etc/sysctl.d/99-skill2env-userns.conf
-```
-
-Without this, every creator shell command fails with
-`bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted` and tasks end in
-`creator_contract_failed`.
+Vibe enforces its permission model in-process (the containers run with `--auto-approve`) and needs
+no nested OS sandbox, so no AppArmor/userns sysctl tuning is required on Ubuntu hosts.
 
 
 

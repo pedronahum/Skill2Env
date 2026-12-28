@@ -36,20 +36,19 @@ subject to the Python minimum version in `pyproject.toml`.
 
 ## Generator container
 
-`generator.Dockerfile` uses `node:22-bookworm-slim` and installs the packages listed
+`generator.Dockerfile` uses `python:3.14-slim-bookworm` and installs the packages listed
 below. The base-image tag and APT packages are not pinned to immutable versions, so
 their exact versions depend on the image and package repositories at build time.
-The default Codex version is set in [generator.py](skill2env/generator.py) and can be
-overridden with `--codex-version`.
+The default Vibe version is set in [generator.py](skill2env/generator.py) and can be
+overridden with `--vibe-version`.
 
 | Component / version | Copyright holder, where available | License | Source | License file / documentation |
 | --- | --- | --- | --- | --- |
-| `node:22-bookworm-slim` image build scripts | Joyent, Inc.; Node.js contributors | MIT for the image build scripts; image contents have their own licenses | [Node image Dockerfile](https://github.com/nodejs/docker-node/blob/main/22/bookworm-slim/Dockerfile) | [Image repository LICENSE](https://raw.githubusercontent.com/nodejs/docker-node/main/LICENSE) |
+| `python:3.14-slim-bookworm` image build scripts | docker-library contributors; Python Software Foundation | MIT for the image build scripts; image contents have their own licenses | [docker-library/python](https://github.com/docker-library/python) | [Image repository LICENSE](https://github.com/docker-library/python/blob/master/LICENSE) |
 | Debian 12 (Bookworm) base-system packages | Respective package authors and contributors, recorded in each package's copyright file | Multiple licenses, including GPL, LGPL, BSD, and MIT; per-package terms apply | [Debian Bookworm packages and sources](https://packages.debian.org/bookworm/) | [Debian license information](https://www.debian.org/legal/licenses/); `/usr/share/doc/<package>/copyright` in the image |
-| Node.js 22.x | Node.js contributors; Joyent, Inc. and other Node contributors | MIT, with bundled third-party licenses | [Node.js](https://github.com/nodejs/node/tree/v22.x) | [LICENSE including bundled components](https://raw.githubusercontent.com/nodejs/node/v22.x/LICENSE) |
-| npm (bundled with Node.js) | npm, Inc. and contributors | Artistic-2.0; dependencies retain their own licenses | [npm CLI](https://github.com/npm/cli) | [LICENSE in Node.js 22.x](https://raw.githubusercontent.com/nodejs/node/v22.x/deps/npm/LICENSE) |
-| Yarn Classic (bundled by the base image; currently 1.22.22) | Yarn Contributors | BSD-2-Clause | [Yarn](https://github.com/yarnpkg/yarn/tree/v1.22.22) | [LICENSE](https://raw.githubusercontent.com/yarnpkg/yarn/v1.22.22/LICENSE) |
-| `@openai/codex` (default 0.146.0) | OpenAI (2025); additional holders in NOTICE | Apache-2.0; MIT for code attributed in NOTICE | [Codex](https://github.com/openai/codex/tree/rust-v0.146.0) | [LICENSE](https://raw.githubusercontent.com/openai/codex/rust-v0.146.0/LICENSE), [NOTICE](https://raw.githubusercontent.com/openai/codex/rust-v0.146.0/NOTICE) |
+| Python 3.14.x | Python Software Foundation | PSF-2.0, with bundled third-party licenses | [Python](https://www.python.org/) | [PSF license](https://docs.python.org/3/license.html) |
+| pip (bundled with Python) | PyPA and contributors | MIT; dependencies retain their own licenses | [pip](https://github.com/pypa/pip) | [LICENSE](https://github.com/pypa/pip/blob/main/LICENSE.txt) |
+| `mistral-vibe` (default 3.2.9) | Mistral AI | Apache-2.0; bundled components retain their own licenses, see NOTICE | [Mistral Vibe](https://github.com/mistralai/mistral-vibe) | [LICENSE](https://github.com/mistralai/mistral-vibe/blob/main/LICENSE), [NOTICE](https://github.com/mistralai/mistral-vibe/blob/main/NOTICE) |
 
 The following are all packages explicitly installed by the Dockerfile's `apt-get
 install` command. The linked Debian copyright records identify upstream sources,

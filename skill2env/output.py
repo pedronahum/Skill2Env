@@ -32,7 +32,7 @@ def write_creator_state(
     _write_json(attempt / "creator-result.json", result.to_dict())
     if axes is not None:
         _write_json(attempt / "axes.json", axes.to_dict())
-    (attempt / "creator-transcript.jsonl").write_text(transcript, encoding="utf-8")
+    (attempt / "creator-transcript.json").write_text(transcript, encoding="utf-8")
     (attempt / "creator-prompt.md").write_text(prompt + "\n", encoding="utf-8")
     return attempt
 

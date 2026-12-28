@@ -1,11 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-FROM node:22-bookworm-slim
+FROM python:3.14-slim-bookworm
 
-ARG CODEX_VERSION
+ARG VIBE_VERSION
 
-RUN test -n "$CODEX_VERSION" \
+RUN test -n "$VIBE_VERSION" \
     && apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         bash \
@@ -19,10 +19,9 @@ RUN test -n "$CODEX_VERSION" \
         tar \
         unzip \
         wget \
-    && npm install --global "@openai/codex@${CODEX_VERSION}" \
-    && mkdir -p /root/.codex \
-    && rm -rf /var/lib/apt/lists/* /root/.npm
+    && pip install --no-cache-dir "mistral-vibe==${VIBE_VERSION}" \
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /workspace
 
-ENTRYPOINT ["codex"]
+ENTRYPOINT ["vibe"]

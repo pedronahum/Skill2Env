@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .buildaudit import BuildAuditor
-from .generator import MAX_WORKFLOWS, ContainerizedCodexRunner
+from .generator import MAX_WORKFLOWS, ContainerizedVibeRunner
 from .output import safe_name, write_corpus_manifest
 from .pipeline import PipelineConfig, SkillPipeline
 from .tracker import RunTracker, make_job_id, utc_now
@@ -29,8 +29,9 @@ class BatchConfig:
     output_root: Path
     run_dir: Path
     model: str
-    reasoning_effort: str
-    codex_version: str
+    analyst_model: str
+    thinking: str
+    vibe_version: str
     generator_image: str
     max_tasks_per_skill: Optional[int] = None
     max_parallel_workers: int = 4
@@ -106,8 +107,9 @@ def create_batch_tracker(config: BatchConfig, specs: List[SkillSpec]) -> RunTrac
             "input_root": str(config.input_root),
             "output_root": str(config.output_root),
             "model": config.model,
-            "reasoning_effort": config.reasoning_effort,
-            "codex_version": config.codex_version,
+            "analyst_model": config.analyst_model,
+            "thinking": config.thinking,
+            "vibe_version": config.vibe_version,
             "generator_image": config.generator_image,
             "max_tasks_per_skill": config.max_tasks_per_skill,
             "max_parallel_workers": config.max_parallel_workers,
@@ -123,7 +125,7 @@ class BatchRunner:
         self,
         config: BatchConfig,
         specs: List[SkillSpec],
-        runner: ContainerizedCodexRunner,
+        runner: ContainerizedVibeRunner,
         tracker: RunTracker,
     ):
         self.config = config
@@ -146,7 +148,7 @@ class BatchRunner:
         else:
             pending = list(self.specs)
         # Pools are sized to the worker budget; the runner's global semaphore is
-        # the true cap on concurrent Codex containers across skills and variants.
+        # the true cap on concurrent Vibe containers across skills and variants.
         executor = ThreadPoolExecutor(
             max_workers=min(self.config.max_parallel_workers, max(len(pending), 1)),
             thread_name_prefix="skill2env-skill",
@@ -205,8 +207,9 @@ class BatchRunner:
             output_dir=spec.output,
             state_dir=spec.state,
             model=self.runner.model,
-            reasoning_effort=self.runner.reasoning_effort,
-            codex_version=self.runner.codex_version,
+            analyst_model=self.runner.analyst_model,
+            thinking=self.runner.thinking,
+            vibe_version=self.runner.vibe_version,
             generator_image=self.runner.image,
             max_tasks_per_skill=self.config.max_tasks_per_skill,
             max_parallel_workers=self.config.max_parallel_workers,

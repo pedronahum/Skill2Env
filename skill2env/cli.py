@@ -14,14 +14,15 @@ from rich.progress import BarColumn, Progress, TextColumn, TimeElapsedColumn
 
 from .batch import BatchConfig, BatchRunner, create_batch_tracker, discover_skills
 from .generator import (
-    DEFAULT_CODEX_VERSION,
-    DEFAULT_MAX_CODEX_ATTEMPTS,
+    DEFAULT_ANALYST_MODEL,
+    DEFAULT_MAX_VIBE_ATTEMPTS,
     DEFAULT_MODEL,
-    DEFAULT_REASONING_EFFORT,
     DEFAULT_RETRY_BASE_DELAY_SEC,
+    DEFAULT_THINKING,
+    DEFAULT_VIBE_VERSION,
     MAX_WORKFLOWS,
-    REASONING_EFFORTS,
-    ContainerizedCodexRunner,
+    THINKING_LEVELS,
+    ContainerizedVibeRunner,
     GeneratorError,
     default_generator_image,
 )
@@ -63,7 +64,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-parallel-workers",
         type=int,
         default=4,
-        help="Maximum Codex agents (planner + creators) running concurrently across the batch",
+        help="Maximum Vibe agents (planner + creators) running concurrently across the batch",
     )
     generate.add_argument(
         "--max-task-size-mib",
@@ -77,34 +78,41 @@ def build_parser() -> argparse.ArgumentParser:
     generate.add_argument(
         "--model",
         default=DEFAULT_MODEL,
-        help="Pinned Codex model identifier used by task creators",
+        help="Pinned Mistral model identifier used by task creators",
     )
     generate.add_argument(
-        "--reasoning-effort",
-        choices=REASONING_EFFORTS,
-        default=DEFAULT_REASONING_EFFORT,
-        help="Codex reasoning effort used by task creators",
+        "--analyst-model",
+        default=DEFAULT_ANALYST_MODEL,
+        help="Pinned Mistral model identifier used by the planning pass",
     )
-    generate.add_argument("--codex-version", default=DEFAULT_CODEX_VERSION)
+    generate.add_argument(
+        "--thinking",
+        choices=THINKING_LEVELS,
+        default=DEFAULT_THINKING,
+        help="Vibe thinking level used by planner and creators",
+    )
+    generate.add_argument("--vibe-version", default=DEFAULT_VIBE_VERSION)
     generate.add_argument(
         "--generator-image",
-        help="Prebuilt Codex image (default builds skill2env's pinned image)",
+        help="Prebuilt Vibe image (default builds skill2env's pinned image)",
     )
     generate.add_argument(
-        "--auth-json",
-        type=Path,
-        default=Path("~/.codex/auth.json"),
-        help="Codex auth file created by 'codex login' (default: ~/.codex/auth.json)",
+        "--api-key-env",
+        default="MISTRAL_API_KEY",
+        help=(
+            "Host environment variable holding the Mistral API key, also read from "
+            "~/.vibe/.env (default: MISTRAL_API_KEY)"
+        ),
     )
     generate.add_argument("--creator-timeout-sec", type=int, default=3600)
     generate.add_argument(
-        "--codex-max-attempts",
+        "--vibe-max-attempts",
         type=int,
-        default=DEFAULT_MAX_CODEX_ATTEMPTS,
-        help="Attempts per Codex call before a transient failure (rate limit, auth refresh race) becomes fatal",
+        default=DEFAULT_MAX_VIBE_ATTEMPTS,
+        help="Attempts per Vibe call before a transient failure (rate limit, upstream error) becomes fatal",
     )
     generate.add_argument(
-        "--codex-retry-base-sec",
+        "--vibe-retry-base-sec",
         type=float,
         default=DEFAULT_RETRY_BASE_DELAY_SEC,
         help="First retry delay; doubles per attempt with jitter, capped at 5 minutes",
@@ -182,14 +190,15 @@ def _run_generate(args: argparse.Namespace) -> None:
     )
     if (run_dir / "manifest.json").exists():
         raise SystemExit(f"--run-dir already contains a run: {run_dir}")
-    image = args.generator_image or default_generator_image(args.codex_version)
+    image = args.generator_image or default_generator_image(args.vibe_version)
     config = BatchConfig(
         input_root=input_root,
         output_root=output_root,
         run_dir=run_dir,
         model=args.model,
-        reasoning_effort=args.reasoning_effort,
-        codex_version=args.codex_version,
+        analyst_model=args.analyst_model,
+        thinking=args.thinking,
+        vibe_version=args.vibe_version,
         generator_image=image,
         max_tasks_per_skill=args.max_tasks_per_skill,
         max_parallel_workers=args.max_parallel_workers,
@@ -229,7 +238,7 @@ def _run_generate(args: argparse.Namespace) -> None:
 def _run_batch_with_progress(
     config: BatchConfig,
     specs: List[Any],
-    runner: ContainerizedCodexRunner,
+    runner: ContainerizedVibeRunner,
     tracker: RunTracker,
 ) -> Dict[str, object]:
     """Run the batch while rendering one overall progress line from tracker state."""
@@ -245,13 +254,7 @@ def _run_batch_with_progress(
     )
 
     def on_status(payload: Dict[str, Any]) -> None:
-        counts = payload.get("counts", {})
-        detail = (
-            f"running {counts.get('running', 0)} · "
-            f"retained {counts.get('succeeded', 0)} · "
-            f"skipped {counts.get('skipped', 0)} · "
-            f"failed {counts.get('failed', 0) + counts.get('cancelled', 0)}"
-        )
+        detail = _detail_line(payload)
         progress.update(
             task_id,
             completed=int(payload.get("terminal_jobs", 0)),
@@ -264,6 +267,25 @@ def _run_batch_with_progress(
             return BatchRunner(config, specs, runner, tracker).run()
     finally:
         tracker.on_status = None
+
+
+def _detail_line(payload: Dict[str, Any]) -> str:
+    """Progress-line detail: aggregate counts plus the latest live job activity."""
+    counts = payload.get("counts", {})
+    detail = (
+        f"running {counts.get('running', 0)} · "
+        f"retained {counts.get('succeeded', 0)} · "
+        f"skipped {counts.get('skipped', 0)} · "
+        f"failed {counts.get('failed', 0) + counts.get('cancelled', 0)}"
+    )
+    running = [
+        (str(state.get("updated_at", "")), str(state.get("message", "")))
+        for state in payload.get("jobs", {}).values()
+        if isinstance(state, dict) and state.get("status") == "running" and state.get("message")
+    ]
+    if running:
+        detail = f"{detail} · {max(running)[1][:70]}"
+    return detail
 
 
 def _run_submit(args: argparse.Namespace) -> None:
@@ -284,18 +306,19 @@ def _run_submit(args: argparse.Namespace) -> None:
         raise SystemExit(returncode)
 
 
-def _make_runner(args: argparse.Namespace, tracker: RunTracker) -> ContainerizedCodexRunner:
-    return ContainerizedCodexRunner(
+def _make_runner(args: argparse.Namespace, tracker: RunTracker) -> ContainerizedVibeRunner:
+    return ContainerizedVibeRunner(
         model=args.model,
-        reasoning_effort=args.reasoning_effort,
-        auth_json=args.auth_json,
-        codex_version=args.codex_version,
+        analyst_model=args.analyst_model,
+        thinking=args.thinking,
+        api_key_env=args.api_key_env,
+        vibe_version=args.vibe_version,
         image=args.generator_image,
         creator_timeout_sec=args.creator_timeout_sec,
         tracker=tracker,
         max_parallel_workers=args.max_parallel_workers,
-        max_codex_attempts=args.codex_max_attempts,
-        retry_base_delay_sec=args.codex_retry_base_sec,
+        max_vibe_attempts=args.vibe_max_attempts,
+        retry_base_delay_sec=args.vibe_retry_base_sec,
     )
 
 
@@ -306,7 +329,7 @@ def _validate_generation_args(args: argparse.Namespace) -> None:
         raise SystemExit("numeric limits must be positive")
     if args.max_task_size_mib < 1:
         raise SystemExit("--max-task-size-mib must be a positive integer")
-    if args.codex_max_attempts < 1 or args.codex_retry_base_sec <= 0:
+    if args.vibe_max_attempts < 1 or args.vibe_retry_base_sec <= 0:
         raise SystemExit("retry settings must be positive")
 
 

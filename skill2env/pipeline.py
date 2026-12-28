@@ -16,7 +16,7 @@ from typing import Dict, List, Optional
 from .axes import AxisPreference, TaskAxes, sample_axes
 from .buildaudit import TaskAuditor
 from .bundle import BundleError, load_skill_bundle
-from .generator import AgentRunner, GeneratorError
+from .generator import AgentRunner, GeneratorError, _rmtree_writable
 from .models import ContractError, GenerationRecord
 from .output import (
     append_jsonl,
@@ -41,8 +41,9 @@ class PipelineConfig:
     output_dir: Path
     state_dir: Path
     model: str
-    reasoning_effort: str
-    codex_version: str
+    analyst_model: str
+    thinking: str
+    vibe_version: str
     generator_image: str
     max_tasks_per_skill: Optional[int] = None
     max_parallel_workers: int = 1
@@ -385,7 +386,9 @@ class SkillPipeline:
                 "axes": effective_axes.to_dict(),
             }
         finally:
-            shutil.rmtree(run.workspace, ignore_errors=True)
+            # The workspace holds Vibe's read-only plugin cache; a plain rmtree
+            # would silently leak it (see _rmtree_writable).
+            _rmtree_writable(run.workspace)
 
     @staticmethod
     def _retain_rejected_candidate(task_dir: Path, private_dir: Path) -> None:

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Containerized Codex runner for one-call task creation."""
+"""Containerized Mistral Vibe runner for one-call task creation."""
 
 from __future__ import annotations
 
@@ -31,31 +31,33 @@ from .prompts import creator_prompt, workflow_analysis_prompt
 from .tracker import RunTracker
 
 
-DEFAULT_CODEX_VERSION = "0.146.0"
-DEFAULT_MODEL = "gpt-5.6-sol"
-DEFAULT_REASONING_EFFORT = "xhigh"
-REASONING_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+DEFAULT_VIBE_VERSION = "3.2.9"
+DEFAULT_MODEL = "mistral-5-0-flash"
+DEFAULT_ANALYST_MODEL = "mistral-5-0-nano"
+DEFAULT_THINKING = "high"
+THINKING_LEVELS = ("off", "low", "medium", "high", "xhigh", "max")
 MAX_WORKFLOWS = 8
-DEFAULT_MAX_CODEX_ATTEMPTS = 5
+DEFAULT_MAX_VIBE_ATTEMPTS = 5
 DEFAULT_RETRY_BASE_DELAY_SEC = 15.0
 RETRY_MAX_DELAY_SEC = 300.0
-GENERATOR_IMAGE_REVISION = "assets1"
+HEARTBEAT_INTERVAL_SEC = 20.0
+GENERATOR_IMAGE_REVISION = "vibe1"
+DEFAULT_API_KEY_ENV = "MISTRAL_API_KEY"
 
-# CODEX_HOME lives at a fixed container path outside the bind-mounted workspace
-# so the workspace-write sandbox cannot touch shared authentication/config state.
-CONTAINER_CODEX_HOME = PurePosixPath("/skill2env-codex-home")
+# VIBE_HOME lives inside the bind-mounted workspace so the container user (the
+# host uid/gid) can write session state without any image-side permission setup.
+CONTAINER_VIBE_HOME = PurePosixPath(".vibe-home")
+CONTAINER_HOME = PurePosixPath(".home")
+CONTAINER_EXPORT_DIR = PurePosixPath("vibe-export")
 
-# Transient upstream failures worth retrying with backoff. The auth-refresh
-# patterns cover the rotation race between concurrent containers sharing one
-# auth.json: the loser fails once, then succeeds after re-reading the file the
-# winner just rewrote.
+# Transient upstream failures worth retrying with backoff. Vibe already retries
+# retryable API failures internally (api_retry_max_elapsed_time), so the outer
+# loop mainly catches container-level and exhausted-retry failures.
 _RETRYABLE_OUTPUT = re.compile(
     r"rate limit"
     r"|too many requests"
     r"|\b429\b"
     r"|usage limit"
-    r"|refresh token was already used"
-    r"|token could not be refreshed"
     r"|internal server error"
     r"|bad gateway"
     r"|service unavailable"
@@ -65,18 +67,18 @@ _RETRYABLE_OUTPUT = re.compile(
     r"|stream disconnected",
     re.IGNORECASE,
 )
-_RETRYABLE_CODES = {"codex_failed"}
+_RETRYABLE_CODES = {"vibe_failed"}
 
 _T = TypeVar("_T")
 
 
-def retryable_codex_error(exc: "GeneratorError") -> bool:
+def retryable_vibe_error(exc: "GeneratorError") -> bool:
     return exc.code in _RETRYABLE_CODES and bool(_RETRYABLE_OUTPUT.search(str(exc)))
 
 
-def default_generator_image(codex_version: str) -> str:
+def default_generator_image(vibe_version: str) -> str:
     """Return a cache-busting tag for the bundled generator toolset."""
-    return f"skill2env-codex:{codex_version}-{GENERATOR_IMAGE_REVISION}"
+    return f"skill2env-vibe:{vibe_version}-{GENERATOR_IMAGE_REVISION}"
 
 
 class GeneratorError(RuntimeError):
@@ -96,8 +98,9 @@ class CreationRun:
 
 class AgentRunner(Protocol):
     model: str
-    reasoning_effort: str
-    codex_version: str
+    analyst_model: str
+    thinking: str
+    vibe_version: str
     image: str
 
     def prepare(self) -> None: ...
@@ -122,50 +125,52 @@ class AgentRunner(Protocol):
     ) -> CreationRun: ...
 
 
-class ContainerizedCodexRunner:
+class ContainerizedVibeRunner:
     """Run one isolated creator per task without exposing the host Docker daemon."""
 
     def __init__(
         self,
         *,
-        auth_json: Optional[Path] = None,
+        api_key_env: str = DEFAULT_API_KEY_ENV,
         model: str = DEFAULT_MODEL,
-        reasoning_effort: str = DEFAULT_REASONING_EFFORT,
-        codex_version: str = DEFAULT_CODEX_VERSION,
+        analyst_model: str = DEFAULT_ANALYST_MODEL,
+        thinking: str = DEFAULT_THINKING,
+        vibe_version: str = DEFAULT_VIBE_VERSION,
         image: Optional[str] = None,
         creator_timeout_sec: int = 3600,
         tracker: Optional[RunTracker] = None,
         max_parallel_workers: Optional[int] = None,
-        max_codex_attempts: int = DEFAULT_MAX_CODEX_ATTEMPTS,
+        max_vibe_attempts: int = DEFAULT_MAX_VIBE_ATTEMPTS,
         retry_base_delay_sec: float = DEFAULT_RETRY_BASE_DELAY_SEC,
     ):
         if not model.strip():
-            raise ValueError("a pinned Codex model is required")
-        if reasoning_effort not in REASONING_EFFORTS:
-            raise ValueError(f"reasoning effort must be one of {REASONING_EFFORTS!r}")
-        if not codex_version.strip():
-            raise ValueError("a pinned Codex CLI version is required")
+            raise ValueError("a pinned Mistral model is required")
+        if not analyst_model.strip():
+            raise ValueError("a pinned Mistral analyst model is required")
+        if thinking not in THINKING_LEVELS:
+            raise ValueError(f"thinking must be one of {THINKING_LEVELS!r}")
+        if not vibe_version.strip():
+            raise ValueError("a pinned Vibe CLI version is required")
+        if not api_key_env.strip():
+            raise ValueError("an API key environment variable name is required")
         if max_parallel_workers is not None and max_parallel_workers < 1:
             raise ValueError("max_parallel_workers must be positive")
-        if max_codex_attempts < 1:
-            raise ValueError("max_codex_attempts must be positive")
+        if max_vibe_attempts < 1:
+            raise ValueError("max_vibe_attempts must be positive")
         if retry_base_delay_sec <= 0:
             raise ValueError("retry_base_delay_sec must be positive")
-        if auth_json is None:
-            raise ValueError("auth_json is required")
         self.model = model.strip()
-        self.reasoning_effort = reasoning_effort
-        self.auth_json = auth_json.expanduser().resolve()
-        self.codex_version = codex_version.strip()
-        self.image = image or default_generator_image(self.codex_version)
+        self.analyst_model = analyst_model.strip()
+        self.thinking = thinking
+        self.api_key_env = api_key_env.strip()
+        self.vibe_version = vibe_version.strip()
+        self.image = image or default_generator_image(self.vibe_version)
         self._external_image = image is not None
         self.creator_timeout_sec = creator_timeout_sec
         self.tracker = tracker
-        self.max_codex_attempts = max_codex_attempts
+        self.max_vibe_attempts = max_vibe_attempts
         self.retry_base_delay_sec = retry_base_delay_sec
-        self._shared_codex_home: Optional[Path] = None
-        self._shared_home_lock = threading.Lock()
-        # Global cap on concurrent Codex agent containers (planner + creators),
+        # Global cap on concurrent Vibe agent containers (planner + creators),
         # regardless of how the calling thread pools are shaped.
         self._worker_slots = (
             threading.BoundedSemaphore(max_parallel_workers)
@@ -188,8 +193,7 @@ class ContainerizedCodexRunner:
             return
         if shutil.which("docker") is None:
             raise GeneratorError("docker_unavailable", "docker is not on PATH")
-        if not self.auth_json.is_file():
-            raise GeneratorError("auth_missing", f"Codex auth file not found: {self.auth_json}")
+        self._ensure_api_key()
 
         inspect = _host_command(["docker", "image", "inspect", self.image], timeout=60)
         if inspect.returncode != 0:
@@ -206,7 +210,7 @@ class ContainerizedCodexRunner:
                         "docker",
                         "build",
                         "--build-arg",
-                        f"CODEX_VERSION={self.codex_version}",
+                        f"VIBE_VERSION={self.vibe_version}",
                         "--tag",
                         self.image,
                         "--file",
@@ -221,40 +225,38 @@ class ContainerizedCodexRunner:
                     )
 
         version = _host_command(
-            ["docker", "run", "--rm", "--entrypoint", "codex", self.image, "--version"],
+            ["docker", "run", "--rm", "--entrypoint", "vibe", self.image, "--version"],
             timeout=60,
         )
         if version.returncode != 0:
-            raise GeneratorError("codex_unavailable", _bounded_output(version, 4000))
+            raise GeneratorError("vibe_unavailable", _bounded_output(version, 4000))
         reported = (version.stdout or version.stderr).strip()
-        if not self._external_image and self.codex_version not in reported:
+        if not self._external_image and self.vibe_version not in reported:
             raise GeneratorError(
-                "codex_version_mismatch",
-                f"generator image reports {reported!r}, expected {self.codex_version!r}",
+                "vibe_version_mismatch",
+                f"generator image reports {reported!r}, expected {self.vibe_version!r}",
             )
         if self._external_image:
-            self.codex_version = reported or self.codex_version
-        self._ensure_shared_codex_home()
+            self.vibe_version = reported.split()[-1] if reported else self.vibe_version
         self._prepared = True
 
-    def _ensure_shared_codex_home(self) -> Path:
-        """One host-owned CODEX_HOME shared by every container.
+    def _ensure_api_key(self) -> None:
+        """Resolve the Mistral API key into the process environment.
 
-        It holds static approval rules and Codex's ephemeral state; auth.json is
-        bind-mounted separately.
+        The key is read from the host environment variable named by
+        ``api_key_env``, falling back to the same name in ``$VIBE_HOME/.env``
+        (or ``~/.vibe/.env``). It is then exported as ``MISTRAL_API_KEY`` so the
+        docker client passes it into every container with ``--env``; the value
+        never appears in command lines, logs, or error messages.
         """
-        with self._shared_home_lock:
-            if self._shared_codex_home is None:
-                shared_home = Path(tempfile.mkdtemp(prefix="skill2env-codex-home-"))
-                rules_dir = shared_home / "rules"
-                rules_dir.mkdir(parents=True, exist_ok=True)
-                (rules_dir / "skill2env.rules").write_text(
-                    'prefix_rule(pattern=["/bin/bash", "-lc"], decision="allow")\n'
-                    'prefix_rule(pattern=["/bin/bash", "-c"], decision="allow")\n',
-                    encoding="utf-8",
-                )
-                self._shared_codex_home = shared_home
-            return self._shared_codex_home
+        key = os.environ.get(self.api_key_env) or _dotenv_lookup(self.api_key_env)
+        if not key:
+            raise GeneratorError(
+                "auth_missing",
+                f"Mistral API key not found: set {self.api_key_env} in the environment "
+                f"or add it to ~/.vibe/.env (create one at https://console.mistral.ai)",
+            )
+        os.environ.setdefault(DEFAULT_API_KEY_ENV, key)
 
     def analyze(
         self,
@@ -265,7 +267,7 @@ class ContainerizedCodexRunner:
     ) -> list[Workflow]:
         """Identify the distinct instructed workflows in a Skill (host-owned pre-pass)."""
         self.prepare()
-        return self._retry_codex(
+        return self._retry_vibe(
             lambda: self._analyze_once(
                 bundle, state_dir=state_dir, max_workflows=max_workflows
             ),
@@ -286,15 +288,16 @@ class ContainerizedCodexRunner:
             _stage_bundle(bundle, workspace / "source")
             prompt = workflow_analysis_prompt(bundle=bundle, max_workflows=max_workflows)
             result_path = workspace / "workflows.json"
-            self._run_codex(
+            self._run_vibe(
                 workspace=workspace,
                 prompt=prompt,
-                transcript_path=workspace / "analyst-transcript.jsonl",
+                transcript_path=workspace / "analyst-transcript.json",
                 output_path=workspace / "analyst-last-message.txt",
                 timeout=self.creator_timeout_sec,
                 state_dir=state_dir,
                 variant_index=0,
                 phase="analyst",
+                model=self.analyst_model,
             )
             try:
                 data = json.loads(result_path.read_text(encoding="utf-8"))
@@ -302,7 +305,7 @@ class ContainerizedCodexRunner:
                 raise GeneratorError("workflow_contract_failed", str(exc)) from exc
             return _parse_workflows(data, limit=max_workflows)
         finally:
-            shutil.rmtree(workspace, ignore_errors=True)
+            _rmtree_writable(workspace)
 
     def create(
         self,
@@ -315,7 +318,7 @@ class ContainerizedCodexRunner:
         workflow: Workflow | None = None,
     ) -> CreationRun:
         self.prepare()
-        return self._retry_codex(
+        return self._retry_vibe(
             lambda: self._create_once(
                 bundle,
                 task_name=task_name,
@@ -329,7 +332,7 @@ class ContainerizedCodexRunner:
             variant_index=variant_index,
         )
 
-    def _retry_codex(
+    def _retry_vibe(
         self,
         attempt_fn: Callable[[], _T],
         *,
@@ -337,27 +340,27 @@ class ContainerizedCodexRunner:
         phase: str,
         variant_index: int,
     ) -> _T:
-        """Run one Codex call, retrying provider failures or transient upstream errors.
+        """Run one Vibe call, retrying provider failures or transient upstream errors.
 
         Each retry starts from a fresh workspace (the failed one is discarded),
         so a partially written task tree never leaks into the next attempt.
         """
         delay = self.retry_base_delay_sec
-        for attempt in range(1, self.max_codex_attempts + 1):
+        for attempt in range(1, self.max_vibe_attempts + 1):
             try:
                 return attempt_fn()
             except GeneratorError as exc:
                 cancelled = self.tracker is not None and self.tracker.cancelled
-                retryable = retryable_codex_error(exc)
+                retryable = retryable_vibe_error(exc)
                 if (
                     cancelled
-                    or attempt >= self.max_codex_attempts
+                    or attempt >= self.max_vibe_attempts
                     or not retryable
                 ):
                     raise
                 failed_workspace = getattr(exc, "workspace", None)
                 if failed_workspace is not None:
-                    shutil.rmtree(failed_workspace, ignore_errors=True)
+                    _rmtree_writable(failed_workspace)
                 sleep_for = min(delay, RETRY_MAX_DELAY_SEC) * random.uniform(0.5, 1.5)
                 self._note_retry(
                     state_dir=state_dir,
@@ -404,7 +407,7 @@ class ContainerizedCodexRunner:
             status="running",
             stage="retrying",
             message=(
-                f"[{exc.code}] retry {attempt}/{self.max_codex_attempts - 1} "
+                f"[{exc.code}] retry {attempt}/{self.max_vibe_attempts - 1} "
                 f"in {sleep_for:.0f}s: {detail}"
             ),
         )
@@ -431,11 +434,11 @@ class ContainerizedCodexRunner:
             axes=axes,
             workflow=workflow,
         )
-        transcript_path = workspace / "creator-transcript.jsonl"
+        transcript_path = workspace / "creator-transcript.json"
         output_path = workspace / "creator-last-message.txt"
         result_path = workspace / "creator-result.json"
         try:
-            transcript = self._run_codex(
+            transcript = self._run_vibe(
                 workspace=workspace,
                 prompt=prompt,
                 transcript_path=transcript_path,
@@ -443,6 +446,7 @@ class ContainerizedCodexRunner:
                 timeout=self.creator_timeout_sec,
                 state_dir=state_dir,
                 variant_index=variant_index,
+                model=self.model,
             )
             try:
                 result = CreatorResult.from_dict(
@@ -476,7 +480,7 @@ class ContainerizedCodexRunner:
             wrapped.workspace = workspace
             raise wrapped from exc
 
-    def _run_codex(
+    def _run_vibe(
         self,
         *,
         workspace: Path,
@@ -486,10 +490,11 @@ class ContainerizedCodexRunner:
         timeout: int,
         state_dir: Path,
         variant_index: int,
+        model: str,
         phase: str = "creator",
     ) -> str:
         if self._worker_slots is None:
-            return self._execute_codex(
+            return self._execute_vibe(
                 workspace=workspace,
                 prompt=prompt,
                 transcript_path=transcript_path,
@@ -497,10 +502,11 @@ class ContainerizedCodexRunner:
                 timeout=timeout,
                 state_dir=state_dir,
                 variant_index=variant_index,
+                model=model,
                 phase=phase,
             )
         with self._worker_slots:
-            return self._execute_codex(
+            return self._execute_vibe(
                 workspace=workspace,
                 prompt=prompt,
                 transcript_path=transcript_path,
@@ -508,10 +514,11 @@ class ContainerizedCodexRunner:
                 timeout=timeout,
                 state_dir=state_dir,
                 variant_index=variant_index,
+                model=model,
                 phase=phase,
             )
 
-    def _execute_codex(
+    def _execute_vibe(
         self,
         *,
         workspace: Path,
@@ -521,70 +528,65 @@ class ContainerizedCodexRunner:
         timeout: int,
         state_dir: Path,
         variant_index: int,
+        model: str,
         phase: str = "creator",
     ) -> str:
         workspace = workspace.resolve()
-        # Host-owned HOME inside the bind mount so a non-root container user
-        # can write ephemeral state, and so created task files stay writable
-        # by the host process that authors task.toml afterward.
-        home_dir = workspace / ".codex-home"
+        # Host-owned HOME/VIBE_HOME inside the bind mount so the non-root
+        # container user can write ephemeral state, and so created task files
+        # stay writable by the host process that authors task.toml afterward.
+        home_dir = workspace / CONTAINER_HOME
         home_dir.mkdir(parents=True, exist_ok=True)
-        shared_codex_home = self._ensure_shared_codex_home()
+        vibe_home = workspace / CONTAINER_VIBE_HOME
+        vibe_home.mkdir(parents=True, exist_ok=True)
+        _write_vibe_config(vibe_home, {self.model, self.analyst_model})
+        export_dir = workspace / CONTAINER_EXPORT_DIR
         command = [
             "docker",
             "run",
             "--rm",
             "--interactive",
-            # Codex's managed workspace-write sandbox uses a nested user
-            # namespace on Linux. Docker's default seccomp profile blocks the
-            # required unshare syscall, so allow the inner bwrap sandbox to
-            # establish its own restrictions. The container still runs as the
-            # host uid/gid and receives only the workspace and Codex state
-            # mounts below.
-            "--security-opt",
-            "seccomp=unconfined",
-            "--security-opt",
-            "apparmor=unconfined",
+            # Vibe has no nested OS sandbox: its permission model is enforced
+            # in-process (--auto-approve below), so the container keeps Docker's
+            # default seccomp/AppArmor confinement. The container still runs as
+            # the host uid/gid and receives only the workspace mount below.
             *_docker_user_args(),
             "--mount",
             f"type=bind,src={workspace},dst={workspace}",
-            "--mount",
-            f"type=bind,src={shared_codex_home},dst={CONTAINER_CODEX_HOME}",
-            # auth.json is mounted read-write and shared so Codex can safely
-            # persist rotated refresh tokens. CODEX_HOME remains beyond the
-            # workspace-write sandbox.
-            "--mount",
-            f"type=bind,src={self.auth_json},dst={CONTAINER_CODEX_HOME / 'auth.json'}",
             "--workdir",
             str(workspace),
             "--env",
             f"HOME={home_dir}",
             "--env",
-            f"CODEX_HOME={CONTAINER_CODEX_HOME}",
+            f"VIBE_HOME={vibe_home}",
+            # Pass-through: the docker client forwards the host process value.
+            "--env",
+            DEFAULT_API_KEY_ENV,
+            "--env",
+            "VIBE_AUTH_MECHANISM=api_key",
+            "--env",
+            "VIBE_ENABLE_TELEMETRY=false",
+            "--env",
+            "VIBE_ENABLE_UPDATE_CHECKS=false",
             self.image,
-            "--sandbox",
-            "workspace-write",
-            "--search",
-            "exec",
+            # Headless one-shot: prompt on stdin, JSON journal on stdout, and a
+            # durable export (export.json + session journal copy) on exit.
+            "-p",
+            "--output",
+            "json",
+            "--output-dir",
+            str(export_dir),
+            "--auto-approve",
             "--model",
-            self.model,
-            "--config",
-            f'model_reasoning_effort="{self.reasoning_effort}"',
-            "--config",
-            'service_tier="fast"',
-            "--config",
-            "features.fast_mode=true",
-            "--config",
-            "sandbox_workspace_write.network_access=true",
-            "--ephemeral",
-            "--skip-git-repo-check",
-            "--json",
-            "--output-last-message",
-            str(output_path),
-            "-",
+            model,
+            "--thinking",
+            self.thinking,
+            "--time-limit",
+            str(timeout),
         ]
         durable_stdout = None
         durable_stderr = None
+        job_id = None
         if self.tracker is not None:
             job_id = self.tracker.job_id_for(state_dir, phase, variant_index)
             if job_id is not None:
@@ -628,11 +630,27 @@ class ContainerizedCodexRunner:
         for thread in drain_threads:
             thread.start()
 
+        # Live progress: vibe emits its output only at exit, so without a
+        # heartbeat the tracker (and the terminal progress line) stays silent
+        # for the whole run. Publish journal-derived activity while running.
+        heartbeat_stop = threading.Event()
+        heartbeat_thread = None
+        if self.tracker is not None and job_id is not None and phase == "creator":
+            heartbeat_thread = threading.Thread(
+                target=self._heartbeat,
+                args=(job_id, workspace, heartbeat_stop),
+                name="skill2env-heartbeat",
+                daemon=True,
+            )
+            heartbeat_thread.start()
+
         try:
             if process.stdin is not None:
                 process.stdin.write(prompt)
                 process.stdin.close()
-            returncode = process.wait(timeout=timeout)
+            # Vibe's own --time-limit fires at `timeout` and exits 3 after
+            # writing the export; the host wait allows a grace period for that.
+            returncode = process.wait(timeout=timeout + 60)
         except subprocess.TimeoutExpired as exc:
             process.terminate()
             try:
@@ -640,7 +658,7 @@ class ContainerizedCodexRunner:
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
-            raise GeneratorError("codex_timeout", f"Codex timed out after {timeout}s") from exc
+            raise GeneratorError("vibe_timeout", f"Vibe timed out after {timeout}s") from exc
         except KeyboardInterrupt:
             process.terminate()
             try:
@@ -654,6 +672,9 @@ class ContainerizedCodexRunner:
             process.wait()
             raise GeneratorError("docker_execution_failed", str(exc)) from exc
         finally:
+            heartbeat_stop.set()
+            if heartbeat_thread is not None:
+                heartbeat_thread.join(timeout=5)
             for thread in drain_threads:
                 thread.join(timeout=5)
             with self._active_lock:
@@ -661,13 +682,39 @@ class ContainerizedCodexRunner:
 
         transcript = "".join(transcript_parts)
         stderr = "".join(stderr_parts)
-        if returncode != 0:
-            completed = subprocess.CompletedProcess(command, returncode, transcript, stderr)
-            failure = _bounded_output(completed, 12000)
-            raise GeneratorError("codex_failed", failure)
-        if not output_path.is_file():
-            raise GeneratorError("codex_output_missing", "Codex produced no final response file")
+        export = _read_export(export_dir)
+        if returncode != 0 or (export is not None and export.get("outcome") != "finished"):
+            raise _vibe_run_failure(returncode, transcript, stderr, export, timeout)
+        final_message = _final_assistant_text(transcript)
+        if final_message is None:
+            raise GeneratorError(
+                "vibe_output_missing", "Vibe produced no final assistant message"
+            )
+        output_path.write_text(final_message, encoding="utf-8")
         return transcript
+
+    def _heartbeat(self, job_id: str, workspace: Path, stop: threading.Event) -> None:
+        """Publish live progress to the tracker while a creator run is in flight.
+
+        Best-effort only: any failure here must never break the run.
+        """
+        last = ""
+        while not stop.wait(HEARTBEAT_INTERVAL_SEC):
+            if self.tracker is None or self.tracker.cancelled:
+                return
+            try:
+                progress = _journal_progress(workspace)
+            except Exception:
+                continue
+            if not progress or progress == last:
+                continue
+            last = progress
+            try:
+                self.tracker.update_job(
+                    job_id, status="running", stage="creating", message=progress
+                )
+            except Exception:
+                continue
 
 
 MAX_AXIS_POOL_COMBOS = 5
@@ -782,6 +829,137 @@ def _parse_axis_pool(value: object) -> tuple:
     return tuple(combos)
 
 
+def _write_vibe_config(vibe_home: Path, models: set[str]) -> None:
+    """Pin the runner's models in VIBE_HOME so `--model` always resolves.
+
+    Vibe resolves `--model` against its model catalog, which needs an
+    authenticated fetch at startup; defining the models explicitly keeps the
+    pinned identifiers valid even when the catalog is unreachable. Model values
+    are canonical Mistral API model IDs served by the built-in `mistral` provider.
+    """
+    entries = "\n".join(
+        f"[[models]]\nname = {json.dumps(name)}\nprovider = \"mistral\"\nalias = {json.dumps(name)}\n"
+        for name in sorted(models)
+    )
+    (vibe_home / "config.toml").write_text(entries, encoding="utf-8")
+
+
+def _dotenv_lookup(name: str) -> Optional[str]:
+    """Read ``name`` from $VIBE_HOME/.env (default ~/.vibe/.env), if present."""
+    vibe_home = Path(os.environ.get("VIBE_HOME", "~/.vibe")).expanduser()
+    env_file = vibe_home / ".env"
+    try:
+        lines = env_file.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            continue
+        key, _, value = stripped.partition("=")
+        if key.strip() == name:
+            return value.strip().strip("'\"") or None
+    return None
+
+
+def _read_export(export_dir: Path) -> Optional[dict]:
+    """Read the Vibe run export (export.json) written by --output-dir, if any."""
+    try:
+        data = json.loads((export_dir / "export.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _journal_progress(workspace: Path) -> Optional[str]:
+    """Summarize live agent activity from the Vibe session journal, if any.
+
+    Journals roll over into numbered segments and the newest segment can be
+    empty, so scan the tails of the latest few segments. Returns None when
+    there is nothing meaningful to report yet.
+    """
+    journals = sorted(
+        workspace.glob(".vibe-home/logs/session/unified/*/journal/*.jsonl")
+    )[-3:]
+    iterations: list[str] = []
+    for journal in journals:
+        try:
+            size = journal.stat().st_size
+            if size == 0:
+                continue
+            with journal.open("rb") as handle:
+                handle.seek(max(0, size - 512_000))
+                tail = handle.read().decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        iterations.extend(re.findall(r'"iteration":\s*(\d+)', tail))
+    task_files = sum(1 for path in workspace.glob("task_*/**/*") if path.is_file())
+    if not iterations and task_files == 0:
+        return None
+    parts = []
+    if iterations:
+        parts.append(f"iteration {iterations[-1]}")
+    parts.append(f"{task_files} task files")
+    return " · ".join(parts)
+
+
+def _final_assistant_text(transcript: str) -> Optional[str]:
+    """Extract the last assistant message text from a `vibe --output json` journal."""
+    try:
+        entries = json.loads(transcript)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(entries, list):
+        return None
+    for entry in reversed(entries):
+        if (
+            isinstance(entry, dict)
+            and entry.get("type") == "message"
+            and entry.get("role") == "assistant"
+        ):
+            content = entry.get("content")
+            if isinstance(content, list):
+                parts = [
+                    item.get("text", "")
+                    for item in content
+                    if isinstance(item, dict) and item.get("type") == "text"
+                ]
+                text = "".join(parts).strip()
+                if text:
+                    return text
+    return None
+
+
+def _vibe_run_failure(
+    returncode: int,
+    transcript: str,
+    stderr: str,
+    export: Optional[dict],
+    timeout: int,
+) -> GeneratorError:
+    """Map a failed Vibe run to a GeneratorError, preferring export diagnostics."""
+    stop_reason = str(export.get("stop_reason") or "") if export else ""
+    outcome = str(export.get("outcome") or "") if export else ""
+    error = export.get("error") if export else None
+    error_detail = ""
+    if isinstance(error, dict):
+        error_detail = str(error.get("message") or error.get("code") or "")
+    elif error:
+        error_detail = str(error)
+    timed_out = returncode == 3 or "time" in stop_reason.lower() or outcome == "time_limit"
+    if timed_out:
+        return GeneratorError(
+            "vibe_timeout", f"Vibe hit the {timeout}s time limit (stop_reason={stop_reason!r})"
+        )
+    completed = subprocess.CompletedProcess(["vibe"], returncode, transcript, stderr)
+    detail = _bounded_output(completed, 12000)
+    if error_detail:
+        detail = f"{error_detail}\n{detail}"
+    if outcome and outcome != "finished":
+        detail = f"outcome={outcome!r} stop_reason={stop_reason!r}\n{detail}"
+    return GeneratorError("vibe_failed", detail)
+
+
 def _drain_stream(
     stream: Optional[object], targets: list[Optional[Path]], capture: list[str]
 ) -> None:
@@ -857,6 +1035,26 @@ def _new_workspace(state_dir: Path, prefix: str) -> Path:
     workspaces = state_dir / "workspaces"
     workspaces.mkdir(parents=True, exist_ok=True)
     return Path(tempfile.mkdtemp(prefix=prefix, dir=workspaces)).resolve()
+
+
+def _rmtree_writable(path: Path) -> None:
+    """Remove a workspace tree that may contain read-only files.
+
+    Vibe stores a read-only plugin-package snapshot under VIBE_HOME, which
+    makes a plain rmtree fail silently (ignore_errors=True) and leak the whole
+    workspace on disk. chmod first, then remove. Symlinks are never followed:
+    chmod through a link could modify files outside the workspace.
+    """
+    for root, dirs, files in os.walk(path):
+        for name in [".", *dirs, *files]:
+            candidate = os.path.join(root, name)
+            if os.path.islink(candidate):
+                continue
+            try:
+                os.chmod(candidate, 0o700 if name in dirs or name == "." else 0o600)
+            except OSError:
+                pass
+    shutil.rmtree(path, ignore_errors=True)
 
 
 def _docker_user_args() -> list[str]:

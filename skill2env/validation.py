@@ -5,7 +5,7 @@
 
 Static validation is intentionally thin: the Harbor Oracle/NOP acceptance run is
 the authoritative quality gate. These checks only stop (a) material that must
-never ship (Codex credentials, private source provenance) and (b) states that
+never ship (API keys, agent credentials, private source provenance) and (b) states that
 would make the Harbor acceptance run itself meaningless (missing required files,
 shell syntax errors, verifier material baked into the environment image).
 Small imperfections in generated data are tolerated by design.
@@ -202,8 +202,12 @@ class TaskPostChecker:
             if not path.is_file() or path.is_symlink():
                 continue
             relative = path.relative_to(task_dir)
-            if path.name.casefold() == "auth.json" or ".codex" in path.parts:
-                errors.append(f"task may contain Codex credentials: {relative}")
+            if (
+                path.name.casefold() in {"auth.json", ".env"}
+                or ".vibe" in path.parts
+                or ".codex" in path.parts
+            ):
+                errors.append(f"task may contain agent credentials or API keys: {relative}")
                 continue
             # task.toml legitimately records the bundle digest in its metadata.
             if path.name != "task.toml":
